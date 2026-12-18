@@ -1,20 +1,28 @@
 #!/bin/bash
-# s5-ubuntu / 1.0.0. Keep this file in UTF-8 with LF line endings.
+# s5-ubuntu / 1.1.0. Keep this file in UTF-8 with LF line endings.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
 umask 077
 if [ "$(id -u)" != 0 ]; then echo '请使用 root 或 sudo 运行。' >&2; exit 1; fi
+[ -r /etc/os-release ] || { echo '缺少 /etc/os-release，无法识别系统。' >&2; exit 1; }
+. /etc/os-release
+if [[ ${ID:-} != ubuntu || ! ${VERSION_ID:-} =~ ^([0-9]{2})\.([0-9]{2})(\.[0-9]+)?$ ]]; then
+    echo "检测到 ${PRETTY_NAME:-未知系统}，本脚本支持 Ubuntu 18.04 及以上版本。" >&2
+    exit 1
+fi
+export S5_RELEASE="$VERSION_ID"
+if (( 10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]} < 1804 )); then
+    echo "检测到 Ubuntu $VERSION_ID，最低需要 18.04。" >&2
+    exit 1
+fi
 if ! /usr/bin/python3 -I -c 'import secrets, typing, ipaddress, fcntl, tempfile, subprocess, hashlib' 2>/dev/null; then
-    . /etc/os-release
-    [ "$ID" = ubuntu ] && [ "$VERSION_ID" = 26.04 ] || { echo '仅适配 Ubuntu 26.04。'; exit 1; }
     apt-get -o Acquire::ForceIPv4=true update
     apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends python3
 fi
-exec /usr/bin/python3 -I -X utf8 - "$0" "$@" <<'S5_PY'
+exec /usr/bin/python3 -I - "$0" "$@" <<'S5_PY'
 import fcntl
 import hashlib
 import ipaddress
-import json
 import os
 from pathlib import Path
 import re
@@ -29,6 +37,8 @@ import time
 from typing import NamedTuple
 
 VERSION = '1.0.5'
+SOURCE_SHA = 'e9d2ba3d2511e3d992368b6ce107788eede14ad5a33093cafb61811bcc459d94'
+RELEASE_URL = 'https://github.com/3proxy/3proxy/releases/download/' + VERSION
 # Upstream release asset name, SHA-256 of the .deb and of bin/3proxy.
 RELEASE = {
     'amd64': ('x86_64', '40c7a0b1c96787585a87212ab9d3bd6903aae3cfb01b9522aec43d8e9dad2da9',
@@ -56,12 +66,22 @@ class Config(NamedTuple):
     password: str
     tag: str
 
+class Host(NamedTuple):
+    release: tuple
+    arch: str
+    systemd: int
+    glibc: tuple
+
+    @property
+    def build_local(self):
+        return self.release < (22, 4) or self.glibc < (2, 34)
+
 def need(ok, msg):
     if not ok:
         raise RuntimeError(msg)
 
 def run(*args, quiet=False, check=True, cwd=None):
-    p = sp.run([str(a) for a in args], text=True, cwd=cwd,
+    p = sp.run([str(a) for a in args], cwd=str(cwd) if cwd else None,
                stdout=sp.PIPE if quiet else None, stderr=sp.PIPE if quiet else None,
                encoding='utf-8', errors='replace', env=dict(os.environ, LC_ALL='C'))
     if check and p.returncode:
@@ -72,10 +92,16 @@ def run(*args, quiet=False, check=True, cwd=None):
 def out(*args):
     return run(*args, quiet=True).stdout.strip()
 
+def unlink(path):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
 def atomic(path, data, mode):
     if isinstance(data, str):
         data = data.encode('utf-8')
-    f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    f = tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False)
     tmp = Path(f.name)
     try:
         with f:
@@ -85,7 +111,7 @@ def atomic(path, data, mode):
             os.fsync(f.fileno())
         os.replace(tmp, path)
     finally:
-        tmp.unlink(missing_ok=True)
+        unlink(tmp)
 
 def randstr(chars, n):
     return ''.join(secrets.choice(chars) for _ in range(n))
@@ -100,8 +126,9 @@ def password():
             return p
 
 def address():
-    routes = json.loads(out('ip', '-j', '-4', 'route', 'get', '1.1.1.1'))
-    ip = routes[0].get('prefsrc') if routes else None
+    route = out('ip', '-4', 'route', 'get', '1.1.1.1')
+    match = re.search(r'\bsrc\s+([0-9.]+)\b', route)
+    ip = match.group(1) if match else None
     need(ip and ipaddress.IPv4Address(ip).is_global and not ipaddress.IPv4Address(ip).is_multicast,
          '未找到直连公网 IPv4。请检查 ip -4 addr 和 ip -4 route。本版不自动配置 NAT。')
     return ip
@@ -134,7 +161,14 @@ def load():
     need(render(c) == data, '检测到手工修改的配置，未覆盖。')
     return c
 
-def service_text():
+def service_text(systemd):
+    if systemd >= 247:
+        credentials = f'LoadCredential=proxy.cfg:{CONF}\nExecStart={BIN} %d/proxy.cfg'
+    else:
+        # systemd opens the protected file before dropping privileges. 3proxy
+        # reads stdin when it cannot reopen the supplied path as DynamicUser.
+        credentials = f'StandardInput=file:{CONF}\nExecStart={BIN} {CONF}'
+    restrict_suid = 'RestrictSUIDSGID=yes' if systemd >= 242 else ''
     return f"""[Unit]
 Description=Single-user IPv4 SOCKS5 (s5-ubuntu)
 Wants=network-online.target
@@ -143,8 +177,7 @@ After=network-online.target
 [Service]
 Type=simple
 DynamicUser=yes
-LoadCredential=proxy.cfg:{CONF}
-ExecStart={BIN} %d/proxy.cfg
+{credentials}
 Restart=on-failure
 RestartSec=4
 UMask=0077
@@ -157,7 +190,7 @@ ProtectHome=yes
 ProtectSystem=strict
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+{restrict_suid}
 RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
 
 [Install]
@@ -165,32 +198,65 @@ WantedBy=multi-user.target
 """
 
 def check_host():
-    osinfo = Path('/etc/os-release').read_text()
-    need(re.search(r'^ID="?ubuntu"?$', osinfo, re.M) and re.search(r'^VERSION_ID="?26\.04"?$', osinfo, re.M),
-         '本版适配 Ubuntu 26.04。')
+    release = tuple(int(x) for x in os.environ['S5_RELEASE'].split('.')[:2])
     need(Path('/run/systemd/system').is_dir(), '需要使用 systemd 的 Ubuntu VPS。')
     arch = out('dpkg', '--print-architecture')
     need(arch in RELEASE, '当前支持 amd64 和 arm64。')
-    return arch
+    version = re.search(r'^systemd\s+(\d+)', out('systemctl', '--version'))
+    need(version and int(version[1]) >= 237, '需要 systemd 237 或更新版本。')
+    glibc = tuple(int(x) for x in out('getconf', 'GNU_LIBC_VERSION').split()[-1].split('.')[:2])
+    host = Host(release, arch, int(version[1]), glibc)
+    mode = '本机源码构建' if host.build_local else '官方预编译包'
+    print(f'Ubuntu {release[0]}.{release[1]:02d} · {arch} · systemd {host.systemd} · {mode}', flush=True)
+    return host
 
-def dependencies():
-    wanted = ['ca-certificates', 'wget', 'iproute2', 'libssl3t64', 'libpcre2-8-0', 'curl']
+def dependencies(host):
+    wanted = ['ca-certificates', 'wget', 'iproute2', 'curl']
+    if host.build_local:
+        wanted.extend(['make', 'gcc', 'libc6-dev', 'tar', 'gzip'])
+    else:
+        ssl = 'libssl3t64' if host.release >= (24, 4) else 'libssl3'
+        wanted.extend([ssl, 'libpcre2-8-0'])
     missing = [p for p in wanted if run('dpkg-query', '-W', '-f=' + '$' + '{Status}', p,
                                          quiet=True, check=False).stdout.strip() != 'install ok installed']
     if missing:
         apt = ('apt-get', '-o', 'Acquire::ForceIPv4=true')
-        run(*apt, 'update')
-        run(*apt, 'install', '--no-install-recommends', '-y', *missing)
+        try:
+            run(*apt, 'update')
+            run(*apt, 'install', '--no-install-recommends', '-y', *missing)
+        except RuntimeError as exc:
+            raise RuntimeError('系统依赖安装失败，请检查 Ubuntu 软件源和该版本的维护状态。') from exc
 
-def get_binary(arch):
-    cpu, expected, binary_hash = RELEASE[arch]
-    url = f'https://github.com/3proxy/3proxy/releases/download/{VERSION}/3proxy-{VERSION}.{cpu}.deb'
+def download(name, expected, dest):
+    run('wget', '--no-config', '-4', '--https-only', '-nv', '-T', '25', '-t', '3',
+        '-O', dest, RELEASE_URL + '/' + name)
+    need(hashlib.sha256(dest.read_bytes()).hexdigest() == expected, '官方软件包校验未通过，终止安装。')
+
+def build_binary(folder):
+    name = '3proxy-' + VERSION
+    package = folder / (name + '.tar.gz')
+    download(package.name, SOURCE_SHA, package)
+    run('tar', '--no-same-owner', '-xzf', package, '-C', folder)
+    root = folder / name
+    (root / 'bin').mkdir(exist_ok=True)
+    print('正在为本机编译 3proxy，只生成主程序 …', flush=True)
+    run('make', '-s', '-j1', '-C', 'src', '-f', '../Makefile.Linux',
+        'WOLFSSL_CHECK=false', 'OPENSSL_CHECK=false', 'PCRE_CHECK=false',
+        'PAM_CHECK=false', 'PLUGINS=', 'HTTPSRV=false', 'EXTRA_CFLAGS=-O2 -fno-lto',
+        'EXTRA_LDFLAGS=-O2 -fno-lto', '../bin/3proxy', cwd=root)
+    binary = (root / 'bin/3proxy').read_bytes()
+    need(binary.startswith(b'\x7fELF'), '源码构建未生成有效的 Linux 程序。')
+    return binary
+
+def get_binary(host):
     with tempfile.TemporaryDirectory(prefix='s5-download-') as folder:
+        print(f'正在下载 3proxy {VERSION} ({host.arch}) 并核对 SHA-256 …', flush=True)
+        if host.build_local:
+            return build_binary(Path(folder))
+        cpu, expected, binary_hash = RELEASE[host.arch]
         pkg = Path(folder) / 'package.deb'
         tree = Path(folder) / 'extracted'
-        print(f'正在下载 3proxy {VERSION} ({arch}) 并核对 SHA-256 …', flush=True)
-        run('wget', '--no-config', '-4', '--https-only', '-nv', '-T', '25', '-t', '3', '-O', pkg, url)
-        need(hashlib.sha256(pkg.read_bytes()).hexdigest() == expected, '官方软件包校验未通过，终止安装。')
+        download(f'3proxy-{VERSION}.{cpu}.deb', expected, pkg)
         run('dpkg-deb', '-x', pkg, tree)
         binary = (tree / 'bin/3proxy').read_bytes()
         need(hashlib.sha256(binary).hexdigest() == binary_hash, '3proxy 程序校验未通过。')
@@ -263,7 +329,7 @@ def probe(c):
     try:
         p = sp.run(['curl', '-q', '--config', '-', '--noproxy', '', '-fsS', '--max-time', '12',
                     '--connect-timeout', '6', '--max-filesize', '128', 'https://api.ipify.org'],
-                   input=params, text=True, capture_output=True, timeout=15)
+                   input=params, encoding='utf-8', stdout=sp.PIPE, stderr=sp.PIPE, timeout=15)
         if p.returncode == 0 and p.stdout.strip() == c.ip:
             print('通过代理验证成功，HTTPS 出口为本机公网 IPv4。')
             return True
@@ -329,7 +395,7 @@ socks5://{c.user}:{c.password}@{c.ip}:{c.port}
 
 def remove_files():
     for path in FILES:
-        path.unlink(missing_ok=True)
+        unlink(path)
     for folder in (ETC, BIN.parent):
         try:
             folder.rmdir()
@@ -344,16 +410,16 @@ def install(source):
         print('已经安装，保留现有账号、密码和端口。')
         show(c)
         return
-    arch = check_host()
+    host = check_host()
     for p in (*FILES, ETC, BIN.parent):
         need(not os.path.lexists(p), f'已有文件或目录 {p}，请确认用途，未覆盖。')
     need(not shutil.which('s5'), '已有名为 s5 的命令，未覆盖。')
     need(not run('systemctl', 'show', '--property=FragmentPath', '--value', SERVICE,
                  quiet=True, check=False).stdout.strip(),
          '已存在同名服务，未覆盖。')
-    dependencies()
+    dependencies(host)
     c = Config(address(), free_port(), username(), password(), secrets.token_hex(6))
-    binary = get_binary(arch)
+    binary = get_binary(host)
     manager = source.read_bytes()
     need(b'# s5-ubuntu /' in manager, '请从下载到本地的 install.sh 执行安装。')
     try:
@@ -364,7 +430,7 @@ def install(source):
                 p.chmod(0o755)
         atomic(BIN, binary, 0o755)
         atomic(MANAGER, manager, 0o700)
-        atomic(UNIT, service_text(), 0o644)
+        atomic(UNIT, service_text(host.systemd), 0o644)
         run('systemctl', 'daemon-reload')
         activate(c)
     except BaseException:
